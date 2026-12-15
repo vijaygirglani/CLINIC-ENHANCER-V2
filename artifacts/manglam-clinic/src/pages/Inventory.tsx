@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { format } from "date-fns";
+import { PurchaseLines, type DraftLine } from "@/components/PurchaseLines";
+import { PriceWatch } from "@/components/PriceWatch";
+import { recordLines, removeForBill } from "@/lib/ptr";
 import { Layout } from "@/components/Layout";
 import {
   getMedicines, addMedicine, updateMedicine, deleteMedicine,
@@ -423,20 +426,45 @@ export default function Inventory() {
   const [billAmount, setBillAmount] = useState(0);
   const [billPendingAmount, setBillPendingAmount] = useState(0);
   const [billNotes, setBillNotes] = useState("");
+  // Optional per-medicine rates. An empty list means the bill saves exactly
+  // as it always has.
+  const [billLines, setBillLines] = useState<DraftLine[]>([]);
+  const [showPriceWatch, setShowPriceWatch] = useState(false);
 
   const resetBillForm = () => {
     setBillPharmacy(""); setBillNo(""); setBillDate(format(new Date(), "yyyy-MM-dd"));
     setBillAmount(0); setBillPendingAmount(0); setBillNotes("");
+    setBillLines([]);
   };
 
   const handleSaveBill = () => {
     if (!billPharmacy.trim()) { toast({ variant: "destructive", title: "Pharmacy name required" }); return; }
     if (billAmount <= 0) { toast({ variant: "destructive", title: "Amount required" }); return; }
-    addSimplePurchaseBill({
+    const saved = addSimplePurchaseBill({
       supplierName: billPharmacy.trim(), billNo: billNo.trim(), billDate,
       grandTotal: billAmount, pendingAmount: Math.min(billPendingAmount, billAmount), notes: billNotes.trim() || undefined,
     });
-    toast({ title: "Purchase bill saved" });
+
+    // Rates are optional and must never block the bill: it is already saved
+    // by this point, so a failure here costs a price note, not a purchase.
+    let recorded = 0;
+    try {
+      recorded = recordLines(billLines, {
+        supplier: billPharmacy.trim(),
+        billNo: billNo.trim() || undefined,
+        billDate,
+        billId: saved.id,
+      });
+    } catch {
+      /* ignore — the bill itself is safe */
+    }
+
+    toast({
+      title: "Purchase bill saved",
+      description: recorded > 0
+        ? `${recorded} medicine ${recorded === 1 ? "rate" : "rates"} recorded.`
+        : undefined,
+    });
     resetBillForm();
     refresh();
   };
@@ -444,7 +472,15 @@ export default function Inventory() {
   const handleDeleteBill = (id: number) => {
     if (!confirm("Delete this purchase bill?")) return;
     deletePurchaseBill(id);
-    toast({ title: "Deleted", description: "Purchase bill removed." });
+    // The recorded rates belong to this bill, so they go with it.
+    let dropped = 0;
+    try { dropped = removeForBill(id); } catch { /* history is best-effort */ }
+    toast({
+      title: "Deleted",
+      description: dropped > 0
+        ? `Purchase bill removed, along with ${dropped} recorded ${dropped === 1 ? "rate" : "rates"}.`
+        : "Purchase bill removed.",
+    });
     refresh();
   };
   const handleMarkPaid = (id: number) => {
@@ -811,9 +847,24 @@ export default function Inventory() {
                     className="w-full px-4 py-2.5 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none" placeholder="e.g. medicines bought" />
                 </div>
               </div>
-              <button onClick={handleSaveBill} className="px-5 py-2.5 rounded-xl font-semibold bg-primary text-white shadow-lg shadow-primary/25 hover:shadow-xl transition-all">
-                Save purchase bill
-              </button>
+              {/* Optional medicine rates. Closed until asked for. */}
+              <div className="mt-4">
+                <PurchaseLines
+                  lines={billLines}
+                  onChange={setBillLines}
+                  inventoryNames={medicines.map(m => m.name)}
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2 mt-4">
+                <button onClick={handleSaveBill} className="px-5 py-2.5 rounded-xl font-semibold bg-primary text-white shadow-lg shadow-primary/25 hover:shadow-xl transition-all">
+                  Save purchase bill
+                </button>
+                <button onClick={() => setShowPriceWatch(true)}
+                  className="px-5 py-2.5 rounded-xl font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-sm transition-all">
+                  Medicine rates
+                </button>
+              </div>
             </div>
 
             {/* Purchase bills table */}
@@ -881,7 +932,7 @@ export default function Inventory() {
                                 <button onClick={() => handleMarkPaid(b.id)} title="Mark as paid" className="p-2 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors"><CheckCircle2 className="w-4 h-4" /></button>
                               )}
                               <button onClick={() => openEditBill(b)} title="Edit bill" className="p-2 text-slate-400 hover:text-primary hover:bg-primary/10 rounded-lg transition-colors"><Edit2 className="w-4 h-4" /></button>
-                              <button onClick={() => handleDeleteBill(b.id)} className="p-2 text-slate-400 hover:text-destructive hover:bg-destructive/10 rounded-lg transition-colors"><Trash2 className="w-4 h-4" /></button>
+                              <button onClick={() => handleDeleteBill(b.id)} title="Delete bill" aria-label="Delete bill" className="p-2 text-slate-400 hover:text-destructive hover:bg-destructive/10 rounded-lg transition-colors"><Trash2 className="w-4 h-4" /></button>
                             </div>
                           </td>
                         </tr>
@@ -1456,6 +1507,9 @@ export default function Inventory() {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Every rate recorded against a purchase bill */}
+      {showPriceWatch && <PriceWatch onClose={() => setShowPriceWatch(false)} />}
     </Layout>
   );
 }
